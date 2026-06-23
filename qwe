@@ -1,0 +1,303 @@
+-- VR Size & Physics Gun ClientScript (Starts Toggled Off)
+-- Place in StarterPlayerScripts or StarterCharacterScripts
+
+local VRService = game:GetService("VRService")
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local Players = game:GetService("Players")
+
+local player = Players.LocalPlayer
+local camera = workspace.CurrentCamera
+
+-- --- CONFIGURATION CONFIG ---
+local MAX_RAYCAST_DISTANCE = 10000 
+local TRACKING_SPEED = 9 
+local DISTANCE_CHANGE_SPEED = 20 
+local SCALE_SPEED = 0.015 
+
+-- Visuals
+local COLOR_WHITE_BEAM = Color3.fromRGB(255, 255, 255)       
+
+-- --- CHANGED HERE: Master switch now starts as FALSE (Disabled) ---
+local IS_SCRIPT_ENABLED = false 
+-- ----------------------------
+
+-- State Variables
+local isHolding = false
+local targetPart = nil
+local currentScale = 1.0
+local holdDistance = 0
+
+-- Effects Instances
+local handAttachment = nil
+local targetAttachment = nil
+local visualBeam = nil
+local currentHighlight = nil
+local scaleGui = nil
+local scaleText = nil
+
+-- --- CREATE SCREEN GUI TOGGLE BUTTON ---
+local toggleGui = Instance.new("ScreenGui")
+toggleGui.Name = "VRArmGunToggleGui"
+toggleGui.ResetOnSpawn = false
+
+local toggleButton = Instance.new("TextButton")
+toggleButton.Size = UDim2.new(0, 150, 0, 50)
+toggleButton.Position = UDim2.new(0, 175, 0, 185) 
+-- --- CHANGED HERE: Set starting visual state to OFF (Red) ---
+toggleButton.BackgroundColor3 = Color3.fromRGB(231, 76, 60) -- Flat Red
+toggleButton.Text = "Resizer: OFF"
+toggleButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+toggleButton.TextSize = 18
+toggleButton.Font = Enum.Font.SourceSansBold
+toggleButton.Parent = toggleGui
+
+-- Round the button corners nicely
+local uiCorner = Instance.new("UICorner")
+uiCorner.CornerRadius = UDim.new(0, 8)
+uiCorner.Parent = toggleButton
+
+toggleGui.Parent = player:WaitForChild("PlayerGui")
+
+-- Helper: Get Right Hand CFrame
+local function getRightHandWorldCFrame()
+    local handCFrame = VRService:GetUserCFrame(Enum.UserCFrame.RightHand)
+    return camera.CFrame * handCFrame
+end
+
+-- Create the floating text display above targets
+local function createScaleIndicator(parentInstance)
+    if scaleGui then scaleGui:Destroy() end
+    
+    scaleGui = Instance.new("BillboardGui")
+    scaleGui.Size = UDim2.new(0, 100, 0, 50)
+    scaleGui.StudsOffset = Vector3.new(0, 2, 0)
+    scaleGui.AlwaysOnTop = true
+    
+    scaleText = Instance.new("TextLabel")
+    scaleText.Size = UDim2.new(1, 0, 1, 0)
+    scaleText.BackgroundTransparency = 1
+    scaleText.TextColor3 = Color3.fromRGB(255, 255, 255)
+    scaleText.TextSize = 24
+    scaleText.Font = Enum.Font.SourceSansBold
+    scaleText.TextStrokeTransparency = 1
+    scaleText.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+    scaleText.Text = string.format("x%.2f", currentScale)
+    scaleText.Parent = scaleGui
+    
+    scaleGui.Parent = parentInstance
+end
+
+-- Create highlight effect
+local function applyHighlight(target)
+    if currentHighlight then currentHighlight:Destroy() end
+    
+    currentHighlight = Instance.new("Highlight")
+    currentHighlight.FillColor = COLOR_WHITE_BEAM
+    currentHighlight.FillTransparency = 0.85
+    currentHighlight.OutlineColor = Color3.fromRGB(255, 255, 255)
+    currentHighlight.OutlineTransparency = 0.3
+    
+    local targetInstance = target:FindFirstAncestorOfClass("Model") or target
+    currentHighlight.Parent = targetInstance
+end
+
+-- Create white visual beam effects directly from the Right Arm position
+local function createBeam(part, hitPosition)
+    if visualBeam then visualBeam:Destroy() end
+    if handAttachment then handAttachment:Destroy() end
+    if targetAttachment then targetAttachment:Destroy() end
+    
+    handAttachment = Instance.new("Attachment")
+    handAttachment.Parent = workspace.Terrain
+    
+    targetAttachment = Instance.new("Attachment")
+    targetAttachment.Parent = part
+    targetAttachment.WorldPosition = hitPosition 
+    
+    visualBeam = Instance.new("Beam")
+    visualBeam.Attachment0 = handAttachment
+    visualBeam.Attachment1 = targetAttachment
+    visualBeam.Color = ColorSequence.new(COLOR_WHITE_BEAM)
+    visualBeam.Width0 = 0.015
+    visualBeam.Width1 = 0.015
+    visualBeam.FaceCamera = true
+    visualBeam.Parent = workspace.Terrain
+end
+
+local function cleanupRayAndVisuals()
+    isHolding = false
+    targetPart = nil
+    currentScale = 1.0
+    
+    if visualBeam then visualBeam:Destroy() visualBeam = nil end
+    if handAttachment then handAttachment:Destroy() end
+    if targetAttachment then targetAttachment:Destroy() end
+    if currentHighlight then currentHighlight:Destroy() currentHighlight = nil end
+    if scaleGui then scaleGui:Destroy() scaleGui = nil end
+end
+
+-- Raycast scan logic targeting unanchored baseparts starting from Right Arm layout
+local function scanForTarget()
+    local handCF = getRightHandWorldCFrame()
+    local rayOrigin = handCF.Position
+    local rayDirection = handCF.LookVector * MAX_RAYCAST_DISTANCE
+    
+    local raycastParams = RaycastParams.new()
+    raycastParams.FilterType = Enum.RaycastFilterType.Exclude
+    if player.Character then
+        raycastParams.FilterDescendantsInstances = {player.Character}
+    end
+    
+    local raycastResult = workspace:Raycast(rayOrigin, rayDirection, raycastParams)
+    
+    if raycastResult and raycastResult.Instance then
+        local hitInstance = raycastResult.Instance
+        if hitInstance:IsA("BasePart") and not hitInstance.Anchored then
+            return hitInstance, raycastResult.Position
+        end
+    end
+    return nil, nil
+end
+
+-- Math-safe scaling system
+local function adjustScale(part, factor)
+    if not part then return end
+    
+    currentScale = math.clamp(currentScale * factor, 0.05, 15.0) 
+    
+    local targetModel = part:FindFirstAncestorOfClass("Model")
+    if targetModel then
+        if not targetModel.PrimaryPart then
+            targetModel.PrimaryPart = part
+        end
+        targetModel:ScaleTo(currentScale)
+    else
+        part.Size = part.Size * factor
+    end
+    
+    if scaleText then
+        scaleText.Text = string.format("x%.2f", currentScale)
+    end
+end
+
+-- --- GUI BUTTON INTERACTION ---
+toggleButton.MouseButton1Click:Connect(function()
+    IS_SCRIPT_ENABLED = not IS_SCRIPT_ENABLED
+    
+    if IS_SCRIPT_ENABLED then
+        toggleButton.BackgroundColor3 = Color3.fromRGB(46, 204, 113) -- Green
+        toggleButton.Text = "Resizer: ON"
+    else
+        toggleButton.BackgroundColor3 = Color3.fromRGB(231, 76, 60) -- Red
+        toggleButton.Text = "Resizer: OFF"
+        cleanupRayAndVisuals()
+    end
+end)
+
+-- --- CONTROLLER INPUT HANDLING ---
+UserInputService.InputBegan:Connect(function(input, processed)
+    if not IS_SCRIPT_ENABLED then return end
+
+    -- Selection Activation (Right Trigger)
+    if input.KeyCode == Enum.KeyCode.ButtonR2 then
+        if not isHolding then
+            local character = player.Character
+            local rightArm = character and character:FindFirstChild("Right Arm")
+            
+            if rightArm then
+                local part, hitPos = scanForTarget()
+                if part then
+                    targetPart = part
+                    isHolding = true
+                    holdDistance = (getRightHandWorldCFrame().Position - hitPos).Magnitude
+                    
+                    createBeam(part, hitPos)
+                    applyHighlight(part)
+                    createScaleIndicator(part)
+                end
+            end
+        end
+    end
+end)
+
+UserInputService.InputEnded:Connect(function(input)
+    if input.KeyCode == Enum.KeyCode.ButtonR2 then
+        cleanupRayAndVisuals()
+    end
+end)
+
+
+-- --- MAIN TRACKING & PHYSICS LOOP ---
+RunService.RenderStepped:Connect(function(deltaTime)
+    if not IS_SCRIPT_ENABLED then
+        cleanupRayAndVisuals()
+        return
+    end
+    
+    local character = player.Character
+    local rightArm = character and character:FindFirstChild("Right Arm")
+    
+    if not rightArm then
+        cleanupRayAndVisuals()
+        return
+    end
+    
+    local handCF = getRightHandWorldCFrame()
+    
+    if isHolding and targetPart and targetPart.Parent then
+        
+        -- READ RAW GAMEPAD STATE DIRECTLY (Bypasses regular game input blocks)
+        local gamepadState = UserInputService:GetGamepadState(Enum.UserInputType.Gamepad1)
+        
+        for _, state in ipairs(gamepadState) do
+            -- 1. Right Thumbstick (Distance Manipulation)
+            if state.KeyCode == Enum.KeyCode.Thumbstick2 then
+                local yValue = state.Position.Y
+                if math.abs(yValue) > 0.1 then 
+                    holdDistance = holdDistance - (yValue * DISTANCE_CHANGE_SPEED * deltaTime)
+                    holdDistance = math.clamp(holdDistance, 2, MAX_RAYCAST_DISTANCE)
+                end
+            end
+            
+            -- 2. Button A Raw State (Shrink / Downscale)
+            if state.KeyCode == Enum.KeyCode.ButtonA and state.UserInputState == Enum.UserInputState.Begin then
+                adjustScale(targetPart, 1 - SCALE_SPEED)
+            end
+            
+            -- 3. Button B Raw State (Grow / Upscale)
+            if state.KeyCode == Enum.KeyCode.ButtonB and state.UserInputState == Enum.UserInputState.Begin then
+                adjustScale(targetPart, 1 + SCALE_SPEED)
+            end
+        end
+        
+        -- Update Hand Attachment Position relative to the character's hands tracking
+        if handAttachment then
+            handAttachment.WorldPosition = handCF.Position
+            handAttachment.CFrame = handCF
+        end
+        
+        -- PHYSICAL VELOCITY FLOATING TRACKING
+        local targetPosition = handCF.Position + (handCF.LookVector * holdDistance)
+        local currentPos = targetPart.Position
+        local velocityNeeded = (targetPosition - currentPos) * TRACKING_SPEED
+        
+        targetPart.AssemblyLinearVelocity = velocityNeeded
+        targetPart.AssemblyAngularVelocity = targetPart.AssemblyAngularVelocity * 0.9 
+        
+        -- Dynamic Beam Lag Curve Calculations
+        if visualBeam and targetAttachment then
+            local lagVector = currentPos - targetPosition
+            local lagDistance = lagVector.Magnitude
+            
+            if lagDistance > 0.5 then
+                local localLag = handCF:VectorToObjectSpace(lagVector)
+                visualBeam.CurveSize0 = localLag.X * 0.5
+                visualBeam.CurveSize1 = -localLag.Y * 0.5
+            else
+                visualBeam.CurveSize0 = 0
+                visualBeam.CurveSize1 = 0
+            end
+        end
+    end
+end)
